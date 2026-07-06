@@ -1,0 +1,343 @@
+-- CPU4:103 Summative Assessment
+-- Member 2 individual SQL file
+-- Focus: clinic/medication analytics, audit trigger, receptionist/patient security and transaction integrity
+-- Run 01_Shared_NHS_Database_2_Members.sql before this file.
+
+USE nhs_group_db;
+
+-- ================================================================
+-- QUERY 1: Appointments hosted by each clinic
+-- Technique: LEFT JOIN, COUNT, GROUP BY
+-- ================================================================
+SELECT
+    c.ClinicID,
+    c.ClinicName,
+    COUNT(a.AppointmentID) AS TotalAppointments
+FROM clinic AS c
+LEFT JOIN appointment AS a
+    ON a.ClinicID = c.ClinicID
+GROUP BY
+    c.ClinicID,
+    c.ClinicName
+ORDER BY
+    TotalAppointments DESC,
+    c.ClinicID;
+
+-- ================================================================
+-- QUERY 2: Clinics with more than one appointment
+-- Technique: INNER JOIN, COUNT, GROUP BY, HAVING
+-- ================================================================
+SELECT
+    c.ClinicID,
+    c.ClinicName,
+    COUNT(a.AppointmentID) AS TotalAppointments
+FROM clinic AS c
+INNER JOIN appointment AS a
+    ON a.ClinicID = c.ClinicID
+GROUP BY
+    c.ClinicID,
+    c.ClinicName
+HAVING COUNT(a.AppointmentID) > 1
+ORDER BY
+    TotalAppointments DESC,
+    c.ClinicID;
+
+-- ================================================================
+-- QUERY 3: Medication usage summary
+-- Technique: LEFT JOIN, COUNT, COUNT(DISTINCT), GROUP BY
+-- ================================================================
+SELECT
+    m.MedicationID,
+    m.MedicationName,
+    COUNT(am.AppointmentID) AS TimesAssigned,
+    COUNT(DISTINCT a.PatientID) AS DistinctPatients
+FROM medication AS m
+LEFT JOIN appointment_medication AS am
+    ON am.MedicationID = m.MedicationID
+LEFT JOIN appointment AS a
+    ON a.AppointmentID = am.AppointmentID
+GROUP BY
+    m.MedicationID,
+    m.MedicationName
+ORDER BY
+    TimesAssigned DESC,
+    m.MedicationID;
+
+-- ================================================================
+-- QUERY 4: Medications not currently assigned
+-- Technique: LEFT JOIN anti-join
+-- ================================================================
+SELECT
+    m.MedicationID,
+    m.MedicationName
+FROM medication AS m
+LEFT JOIN appointment_medication AS am
+    ON am.MedicationID = m.MedicationID
+WHERE am.AppointmentID IS NULL
+ORDER BY
+    m.MedicationID;
+
+-- ================================================================
+-- QUERY 5: Clinic and medication activity summary
+-- Technique: multiple LEFT JOINs, COUNT(DISTINCT), aggregate reporting
+-- ================================================================
+SELECT
+    c.ClinicID,
+    c.ClinicName,
+    COUNT(DISTINCT a.AppointmentID) AS TotalAppointments,
+    COUNT(DISTINCT am.MedicationID) AS DifferentMedications,
+    COUNT(am.MedicationID) AS MedicationAssignments
+FROM clinic AS c
+LEFT JOIN appointment AS a
+    ON a.ClinicID = c.ClinicID
+LEFT JOIN appointment_medication AS am
+    ON am.AppointmentID = a.AppointmentID
+GROUP BY
+    c.ClinicID,
+    c.ClinicName
+ORDER BY
+    MedicationAssignments DESC,
+    c.ClinicID;
+
+-- ================================================================
+-- STORED PROCEDURE: clinic medication summary
+-- Different from Member 1's patient-care procedure.
+-- ================================================================
+DROP PROCEDURE IF EXISTS GetClinicMedicationSummary;
+
+DELIMITER //
+CREATE PROCEDURE GetClinicMedicationSummary(IN pClinicID CHAR(4))
+BEGIN
+    SELECT
+        c.ClinicID,
+        c.ClinicName,
+        a.AppointmentID,
+        a.AppointmentDate,
+        a.AppointmentTime,
+        p.PatientName,
+        d.DoctorName,
+        COALESCE(
+            GROUP_CONCAT(m.MedicationName ORDER BY m.MedicationName SEPARATOR ', '),
+            'No medication'
+        ) AS Medications
+    FROM clinic AS c
+    INNER JOIN appointment AS a
+        ON a.ClinicID = c.ClinicID
+    INNER JOIN patient AS p
+        ON p.PatientID = a.PatientID
+    INNER JOIN doctor AS d
+        ON d.DoctorID = a.DoctorID
+    LEFT JOIN appointment_medication AS am
+        ON am.AppointmentID = a.AppointmentID
+    LEFT JOIN medication AS m
+        ON m.MedicationID = am.MedicationID
+    WHERE c.ClinicID = pClinicID
+    GROUP BY
+        c.ClinicID,
+        c.ClinicName,
+        a.AppointmentID,
+        a.AppointmentDate,
+        a.AppointmentTime,
+        p.PatientName,
+        d.DoctorName
+    ORDER BY
+        a.AppointmentDate,
+        a.AppointmentTime;
+END//
+DELIMITER ;
+
+CALL GetClinicMedicationSummary('C002');
+
+-- ================================================================
+-- AUDIT TRIGGER: records medication assignments
+-- Different from Member 1's past-date validation trigger.
+-- ================================================================
+DROP TRIGGER IF EXISTS TRG_AUDIT_MEDICATION_ASSIGNMENT;
+DROP TABLE IF EXISTS medication_assignment_audit_m2;
+
+CREATE TABLE medication_assignment_audit_m2 (
+    AuditID INT NOT NULL AUTO_INCREMENT,
+    AppointmentID CHAR(4) NOT NULL,
+    MedicationID CHAR(4) NOT NULL,
+    ActionType VARCHAR(20) NOT NULL,
+    ChangedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    ChangedBy VARCHAR(100) NOT NULL,
+    CONSTRAINT pk_medication_assignment_audit_m2 PRIMARY KEY (AuditID)
+) ENGINE = InnoDB;
+
+DELIMITER //
+CREATE TRIGGER TRG_AUDIT_MEDICATION_ASSIGNMENT
+AFTER INSERT ON appointment_medication
+FOR EACH ROW
+BEGIN
+    INSERT INTO medication_assignment_audit_m2
+    (
+        AppointmentID,
+        MedicationID,
+        ActionType,
+        ChangedBy
+    )
+    VALUES
+    (
+        NEW.AppointmentID,
+        NEW.MedicationID,
+        'INSERT',
+        CURRENT_USER()
+    );
+END//
+DELIMITER ;
+
+-- Trigger test inside a transaction so the original shared data is preserved.
+START TRANSACTION;
+
+INSERT INTO appointment_medication (AppointmentID, MedicationID)
+VALUES ('A002', 'M010');
+
+SELECT
+    AuditID,
+    AppointmentID,
+    MedicationID,
+    ActionType,
+    ChangedAt,
+    ChangedBy
+FROM medication_assignment_audit_m2
+ORDER BY AuditID DESC;
+
+ROLLBACK;
+
+SELECT
+    AppointmentID,
+    MedicationID
+FROM appointment_medication
+WHERE AppointmentID = 'A002'
+  AND MedicationID = 'M010';
+
+-- ================================================================
+-- SECURITY: Member 2 receptionist-focused access controls
+-- Different from Member 1's doctor-role security.
+-- ================================================================
+DROP VIEW IF EXISTS receptionist_clinic_schedule_m2;
+
+CREATE VIEW receptionist_clinic_schedule_m2 AS
+SELECT
+    a.AppointmentID,
+    a.AppointmentDate,
+    a.AppointmentTime,
+    p.PatientName,
+    d.DoctorName,
+    c.ClinicName
+FROM appointment AS a
+INNER JOIN patient AS p
+    ON p.PatientID = a.PatientID
+INNER JOIN doctor AS d
+    ON d.DoctorID = a.DoctorID
+INNER JOIN clinic AS c
+    ON c.ClinicID = a.ClinicID;
+
+DROP USER IF EXISTS 'receptionist_demo_m2'@'localhost';
+DROP ROLE IF EXISTS 'role_nhs_receptionist_m2';
+CREATE ROLE 'role_nhs_receptionist_m2';
+
+GRANT SELECT ON nhs_group_db.receptionist_clinic_schedule_m2 TO 'role_nhs_receptionist_m2';
+GRANT SELECT ON nhs_group_db.patient TO 'role_nhs_receptionist_m2';
+GRANT SELECT ON nhs_group_db.doctor TO 'role_nhs_receptionist_m2';
+GRANT SELECT ON nhs_group_db.clinic TO 'role_nhs_receptionist_m2';
+GRANT SELECT, INSERT, UPDATE ON nhs_group_db.appointment TO 'role_nhs_receptionist_m2';
+GRANT EXECUTE ON PROCEDURE nhs_group_db.GetClinicMedicationSummary TO 'role_nhs_receptionist_m2';
+
+CREATE USER 'receptionist_demo_m2'@'localhost'
+IDENTIFIED BY 'M2_ChangeThisDemoPassword!';
+
+GRANT 'role_nhs_receptionist_m2' TO 'receptionist_demo_m2'@'localhost';
+SET DEFAULT ROLE 'role_nhs_receptionist_m2' TO 'receptionist_demo_m2'@'localhost';
+
+SHOW GRANTS FOR 'role_nhs_receptionist_m2';
+SHOW GRANTS FOR 'receptionist_demo_m2'@'localhost';
+
+-- Run this next test from a separate Workbench connection as receptionist_demo_m2.
+-- It should fail because the receptionist role has not been granted DELETE on medication.
+--
+-- SELECT CURRENT_USER(), CURRENT_ROLE();
+-- DELETE FROM nhs_group_db.medication
+-- WHERE MedicationID = 'M010';
+
+-- ================================================================
+-- DATA PROTECTION: salted hash demonstration
+-- ================================================================
+DROP TABLE IF EXISTS staff_login_m2;
+
+CREATE TABLE staff_login_m2 (
+    StaffLoginID INT NOT NULL AUTO_INCREMENT,
+    LoginName VARCHAR(60) NOT NULL,
+    PasswordSalt CHAR(32) NOT NULL,
+    PasswordHash CHAR(64) NOT NULL,
+    AccountCreatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT pk_staff_login_m2 PRIMARY KEY (StaffLoginID),
+    CONSTRAINT uq_staff_login_name_m2 UNIQUE (LoginName)
+) ENGINE = InnoDB;
+
+SET @m2_salt = HEX(RANDOM_BYTES(16));
+
+INSERT INTO staff_login_m2
+(
+    LoginName,
+    PasswordSalt,
+    PasswordHash
+)
+VALUES
+(
+    'receptionist_demo_m2',
+    @m2_salt,
+    SHA2(CONCAT(@m2_salt, 'M2DemoPasswordNotForSubmission'), 256)
+);
+
+SELECT
+    LoginName,
+    PasswordSalt,
+    LEFT(PasswordHash, 20) AS HashPreview,
+    AccountCreatedAt
+FROM staff_login_m2;
+
+-- ================================================================
+-- PREPARED STATEMENT: safe clinic lookup
+-- ================================================================
+PREPARE FindClinicByID FROM
+    'SELECT ClinicID, ClinicName, ClinicAddress
+     FROM nhs_group_db.clinic
+     WHERE ClinicID = ?';
+
+SET @RequestedClinicID = 'C002';
+
+EXECUTE FindClinicByID USING @RequestedClinicID;
+
+DEALLOCATE PREPARE FindClinicByID;
+
+-- ================================================================
+-- TRANSACTION TEST: medication assignment rollback
+-- ================================================================
+START TRANSACTION;
+
+INSERT INTO appointment_medication (AppointmentID, MedicationID)
+VALUES ('A002', 'M010');
+
+SELECT
+    'Before ROLLBACK' AS TestStage,
+    AppointmentID,
+    MedicationID
+FROM appointment_medication
+WHERE AppointmentID = 'A002'
+  AND MedicationID = 'M010';
+
+ROLLBACK;
+
+SELECT
+    'After ROLLBACK' AS TestStage,
+    AppointmentID,
+    MedicationID
+FROM appointment_medication
+WHERE AppointmentID = 'A002'
+  AND MedicationID = 'M010';
+
+
+
+  
